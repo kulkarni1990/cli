@@ -2,9 +2,17 @@ const messagesEl = document.getElementById("messages");
 const form = document.getElementById("composer");
 const input = document.getElementById("input");
 const sendBtn = document.getElementById("send");
-const STORAGE_KEY = "claude-chat-history";
+const SESSION_KEY = "claude-chat-session";
 
-let history = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+function newSessionId() {
+  return (crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9-]/g, "");
+}
+
+// The server keeps the conversation (LangChain memory); the browser only
+// remembers which session it belongs to.
+let sessionId = localStorage.getItem(SESSION_KEY) || newSessionId();
+localStorage.setItem(SESSION_KEY, sessionId);
+let history = [];
 
 function renderMarkdown(text) {
   if (window.marked && window.DOMPurify) return DOMPurify.sanitize(marked.parse(text));
@@ -24,16 +32,12 @@ function addBubble(role, text = "") {
   return el;
 }
 
-function save() { localStorage.setItem(STORAGE_KEY, JSON.stringify(history)); }
-
 function renderAll() {
   messagesEl.innerHTML = history.length ? "" : '<div class="empty">Ask me anything to get started.</div>';
   history.forEach((m) => addBubble(m.role, m.content));
 }
 
 async function send(text) {
-  history.push({ role: "user", content: text });
-  save();
   addBubble("user", text);
   const bubble = addBubble("assistant");
   bubble.classList.add("typing");
@@ -45,7 +49,7 @@ async function send(text) {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: history }),
+      body: JSON.stringify({ session_id: sessionId, message: text }),
     });
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 
@@ -82,12 +86,9 @@ async function send(text) {
     input.focus();
   }
 
-  if (failed || !reply) {
-    history.pop(); // drop the unanswered user turn so the next request stays valid
-  } else {
-    history.push({ role: "assistant", content: reply });
+  if (!failed && reply) {
+    history.push({ role: "user", content: text }, { role: "assistant", content: reply });
   }
-  save();
 }
 
 form.addEventListener("submit", (e) => {
@@ -107,10 +108,20 @@ input.addEventListener("input", () => {
   input.style.height = `${input.scrollHeight}px`;
 });
 
-document.getElementById("new-chat").addEventListener("click", () => {
+document.getElementById("new-chat").addEventListener("click", async () => {
+  await fetch(`/api/history/${sessionId}`, { method: "DELETE" }).catch(() => {});
+  sessionId = newSessionId();
+  localStorage.setItem(SESSION_KEY, sessionId);
   history = [];
-  save();
   renderAll();
 });
 
-renderAll();
+async function loadHistory() {
+  try {
+    const res = await fetch(`/api/history/${sessionId}`);
+    if (res.ok) history = await res.json();
+  } catch { /* server unreachable: start empty */ }
+  renderAll();
+}
+
+loadHistory();
