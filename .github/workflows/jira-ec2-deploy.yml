@@ -1,0 +1,84 @@
+name: Jira EC2 deploy
+
+# Fired by a Jira Automation rule when a ticket moves to "Approved".
+on:
+  repository_dispatch:
+    types: [jira-ec2-approved]
+
+permissions:
+  id-token: write   # AWS OIDC
+  contents: read
+
+concurrency:
+  group: ec2-${{ github.event.client_payload.issue_key }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: aws-prod   # optional: add required reviewers for a second gate
+    env:
+      ISSUE_KEY: ${{ github.event.client_payload.issue_key }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      ALLOWED_ISSUE_KEYS: ${{ vars.ALLOWED_ISSUE_KEYS }}   # e.g. ABC-123
+      JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      JIRA_FIELD_INSTANCE_NAME: ${{ vars.JIRA_FIELD_INSTANCE_NAME }}
+      JIRA_FIELD_INSTANCE_TYPE: ${{ vars.JIRA_FIELD_INSTANCE_TYPE }}
+      JIRA_MANAGER_GROUP: ${{ vars.JIRA_MANAGER_GROUP }}
+      JIRA_APPROVED_STATUS: ${{ vars.JIRA_APPROVED_STATUS }}
+      JIRA_DONE_TRANSITION_ID: ${{ vars.JIRA_DONE_TRANSITION_ID }}
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+      TF_VAR_subnet_id: ${{ vars.EC2_SUBNET_ID }}
+      TF_VAR_security_group_ids: ${{ vars.EC2_SECURITY_GROUP_IDS }}  # e.g. ["sg-0abc"]
+      TF_IN_AUTOMATION: "1"
+
+    steps:
+      - name: Check issue key is allowed
+        run: |
+          [[ "$ISSUE_KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || { echo "bad issue key"; exit 1; }
+          ok=false
+          IFS=',' read -ra allowed <<< "$ALLOWED_ISSUE_KEYS"
+          for p in "${allowed[@]}"; do
+            p="${p//[[:space:]]/}"
+            [[ -n "$p" && "$ISSUE_KEY" == $p ]] && ok=true
+          done
+          [[ "$ok" == true ]] || { echo "$ISSUE_KEY not allowed (ALLOWED_ISSUE_KEYS=$ALLOWED_ISSUE_KEYS)"; exit 1; }
+
+      - uses: actions/checkout@v4
+
+      - name: Read Jira ticket and verify manager approval
+        run: |
+          chmod +x scripts/*.sh .claude/hooks/*.sh
+          ./scripts/fetch-jira-request.sh
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init (one state file per ticket)
+        run: |
+          terraform -chdir=terraform/ec2 init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=ec2/${ISSUE_KEY}.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ vars.TF_LOCK_TABLE }}"
+
+      - name: Claude deploys using the ec2-deploy skill
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Use the ec2-deploy skill to deploy the EC2 instance requested in
+            request/jira-request.json. Follow the skill exactly.
+          claude_args: --max-turns 15
+
+      - name: Report back to Jira
+        if: always()
+        run: ./scripts/jira-report.sh
